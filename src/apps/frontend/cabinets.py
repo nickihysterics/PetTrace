@@ -1174,3 +1174,374 @@ def mar_board(request):
             "can_change": request.user.has_perm("visits.change_medicationadministration"),
         },
     )
+
+
+def _sum_payments(invoice: Invoice) -> Decimal:
+    return Payment.objects.filter(invoice=invoice).aggregate(total=Sum("amount"))[
+        "total"
+    ] or Decimal("0")
+
+
+def _sum_adjustments(invoice: Invoice) -> tuple[Decimal, Decimal]:
+    refunds = PaymentAdjustment.objects.filter(
+        payment__invoice=invoice,
+        adjustment_type=PaymentAdjustment.AdjustmentType.REFUND,
+    ).aggregate(total=Sum("amount"))["total"] or Decimal("0")
+    corrections = PaymentAdjustment.objects.filter(
+        payment__invoice=invoice,
+        adjustment_type=PaymentAdjustment.AdjustmentType.CORRECTION,
+    ).aggregate(total=Sum("amount"))["total"] or Decimal("0")
+    return refunds, corrections
+
+
+def _sync_invoice_payment_status(*, invoice: Invoice, actor=None) -> Invoice:
+    paid_total = _sum_payments(invoice)
+    refunds, corrections = _sum_adjustments(invoice)
+    net_paid = paid_total - abs(refunds) + corrections
+
+    if net_paid >= invoice.total_amount and invoice.total_amount > 0:
+        if invoice.status != Invoice.InvoiceStatus.PAID:
+            invoice.status = Invoice.InvoiceStatus.PAID
+            invoice.save(update_fields=["status", "updated_at"])
+
+            visit = invoice.visit
+            auto_close_visit = get_setting_bool("visit.auto_close_on_payment", default=True)
+            if auto_close_visit and visit.status == Visit.VisitStatus.COMPLETED:
+                previous = visit.status
+                visit.transition_to(Visit.VisitStatus.CLOSED)
+                visit.save(update_fields=["status", "ended_at", "updated_at"])
+                VisitEvent.objects.create(
+                    visit=visit,
+                    from_status=previous,
+                    to_status=visit.status,
+                    actor=actor,
+                    notes=f"Визит автоматически закрыт после оплаты счета #{invoice.id}",
+                )
+        return invoice
+
+    if invoice.status == Invoice.InvoiceStatus.PAID:
+        invoice.status = Invoice.InvoiceStatus.POSTED
+        invoice.save(update_fields=["status", "updated_at"])
+    return invoice
+
+
+def _resolve_discount_rule(invoice: Invoice, *, promo_code: str = "", rule_id: int | None = None):
+    if rule_id:
+        return DiscountRule.objects.filter(id=rule_id, is_active=True).first()
+
+    visit_owner = getattr(invoice.visit, "owner", None)
+    if promo_code:
+        return DiscountRule.objects.filter(
+            is_active=True,
+            scope=DiscountRule.RuleScope.PROMO,
+            promo_code__iexact=promo_code,
+        ).first()
+
+    owner_rule = None
+    if visit_owner:
+        owner_rule = DiscountRule.objects.filter(
+            is_active=True,
+            scope=DiscountRule.RuleScope.OWNER,
+            owner=visit_owner,
+            auto_apply=True,
+        ).first()
+    if owner_rule:
+        return owner_rule
+
+    if visit_owner:
+        owner_tag_ids = visit_owner.tag_assignments.values_list("tag_id", flat=True)
+        tag_rule = DiscountRule.objects.filter(
+            is_active=True,
+            scope=DiscountRule.RuleScope.OWNER_TAG,
+            owner_tag_id__in=owner_tag_ids,
+            auto_apply=True,
+        ).first()
+        if tag_rule:
+            return tag_rule
+
+    return DiscountRule.objects.filter(
+        is_active=True,
+        scope=DiscountRule.RuleScope.GLOBAL,
+        auto_apply=True,
+    ).first()
+
+
+@login_required
+def finance_board(request):
+    _ensure_perm(request.user, "billing.view_invoice")
+
+    status_filter = (request.GET.get("status") or request.POST.get("status_filter") or "").strip()
+    scoped_visits_qs = restrict_queryset_for_user_scope(
+        queryset=Visit.objects.select_related("pet", "owner", "branch", "cabinet"),
+        user=request.user,
+        branch_field="branch",
+        cabinet_field="cabinet",
+    )
+    scoped_invoices_qs = restrict_queryset_for_user_scope(
+        queryset=Invoice.objects.select_related(
+            "visit",
+            "visit__pet",
+            "visit__owner",
+            "applied_discount_rule",
+        ).prefetch_related(
+            "lines",
+            Prefetch(
+                "payments",
+                queryset=Payment.objects.prefetch_related("adjustments").order_by("-paid_at"),
+            ),
+        ),
+        user=request.user,
+        branch_field="visit__branch",
+        cabinet_field="visit__cabinet",
+    )
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        try:
+            if action == "create_invoice":
+                _ensure_perm(request.user, "billing.add_invoice")
+                visit = get_object_or_404(scoped_visits_qs, pk=request.POST.get("visit_id"))
+                invoice, created = Invoice.objects.get_or_create(visit=visit)
+                if created:
+                    messages.success(request, f"Счет #{invoice.id} создан.")
+                else:
+                    messages.info(request, f"Счет #{invoice.id} уже существует.")
+
+            elif action == "add_line":
+                _ensure_perm(request.user, "billing.add_invoiceline")
+                invoice = get_object_or_404(scoped_invoices_qs, pk=request.POST.get("invoice_id"))
+                description = (request.POST.get("description") or "").strip()
+                if not description:
+                    raise ValidationError("Описание услуги обязательно")
+                quantity = _parse_decimal(
+                    request.POST.get("quantity"), "quantity", allow_blank=False
+                )
+                unit_price = _parse_decimal(
+                    request.POST.get("unit_price"), "unit_price", allow_blank=False
+                )
+                if quantity <= 0 or unit_price < 0:
+                    raise ValidationError("quantity должен быть > 0, unit_price должен быть >= 0")
+                price_item = None
+                if request.POST.get("price_item_id"):
+                    price_item = get_object_or_404(
+                        PriceItem.objects.filter(is_active=True),
+                        pk=request.POST.get("price_item_id"),
+                    )
+                InvoiceLine.objects.create(
+                    invoice=invoice,
+                    price_item=price_item,
+                    description=description,
+                    quantity=quantity,
+                    unit_price=unit_price,
+                )
+                invoice.recalculate_totals()
+                invoice.save(update_fields=["subtotal_amount", "total_amount", "updated_at"])
+                messages.success(request, f"Позиция добавлена в счет #{invoice.id}.")
+
+            elif action == "void_line":
+                _ensure_perm(request.user, "billing.change_invoiceline")
+                line = get_object_or_404(
+                    InvoiceLine.objects.select_related("invoice"),
+                    pk=request.POST.get("line_id"),
+                    invoice__in=scoped_invoices_qs,
+                )
+                line.is_void = True
+                line.void_reason = (request.POST.get("void_reason") or "").strip()
+                line.save(update_fields=["is_void", "void_reason", "updated_at"])
+                invoice = line.invoice
+                invoice.recalculate_totals()
+                invoice.save(update_fields=["subtotal_amount", "total_amount", "updated_at"])
+                messages.success(request, f"Позиция #{line.id} сторнирована.")
+
+            elif action == "invoice_recalculate":
+                _ensure_perm(request.user, "billing.change_invoice")
+                invoice = get_object_or_404(scoped_invoices_qs, pk=request.POST.get("invoice_id"))
+                invoice.recalculate_totals()
+                invoice.save(update_fields=["subtotal_amount", "total_amount", "updated_at"])
+                messages.success(request, f"Счет #{invoice.id} пересчитан.")
+
+            elif action == "invoice_form":
+                _ensure_perm(request.user, "billing.change_invoice")
+                invoice = get_object_or_404(scoped_invoices_qs, pk=request.POST.get("invoice_id"))
+                invoice.recalculate_totals()
+                if invoice.status == Invoice.InvoiceStatus.DRAFT:
+                    invoice.status = Invoice.InvoiceStatus.FORMED
+                if invoice.formed_at is None:
+                    invoice.formed_at = timezone.now()
+                invoice.save(
+                    update_fields=[
+                        "subtotal_amount",
+                        "total_amount",
+                        "status",
+                        "formed_at",
+                        "updated_at",
+                    ]
+                )
+                messages.success(request, f"Счет #{invoice.id} сформирован.")
+
+            elif action == "invoice_post":
+                _ensure_perm(request.user, "billing.change_invoice")
+                invoice = get_object_or_404(scoped_invoices_qs, pk=request.POST.get("invoice_id"))
+                invoice.recalculate_totals()
+                if invoice.status == Invoice.InvoiceStatus.DRAFT:
+                    invoice.status = Invoice.InvoiceStatus.FORMED
+                invoice.status = Invoice.InvoiceStatus.POSTED
+                if invoice.formed_at is None:
+                    invoice.formed_at = timezone.now()
+                if invoice.posted_at is None:
+                    invoice.posted_at = timezone.now()
+                invoice.save(
+                    update_fields=[
+                        "subtotal_amount",
+                        "total_amount",
+                        "status",
+                        "formed_at",
+                        "posted_at",
+                        "updated_at",
+                    ]
+                )
+                messages.success(request, f"Счет #{invoice.id} проведен.")
+
+            elif action == "invoice_apply_discount":
+                _ensure_perm(request.user, "billing.change_invoice")
+                invoice = get_object_or_404(scoped_invoices_qs, pk=request.POST.get("invoice_id"))
+                promo_code = (request.POST.get("promo_code") or "").strip()
+                rule_raw = (request.POST.get("discount_rule_id") or "").strip()
+                rule_id = int(rule_raw) if rule_raw else None
+                rule = _resolve_discount_rule(invoice, promo_code=promo_code, rule_id=rule_id)
+                invoice.recalculate_totals()
+                if rule is None:
+                    invoice.applied_discount_rule = None
+                    invoice.discount_amount = Decimal("0")
+                    invoice.discount_code = promo_code
+                else:
+                    invoice.applied_discount_rule = rule
+                    invoice.discount_amount = rule.calculate_discount_amount(
+                        invoice.subtotal_amount
+                    )
+                    invoice.discount_code = promo_code or rule.promo_code
+                invoice.recalculate_totals()
+                invoice.save(
+                    update_fields=[
+                        "applied_discount_rule",
+                        "discount_amount",
+                        "discount_code",
+                        "subtotal_amount",
+                        "total_amount",
+                        "updated_at",
+                    ]
+                )
+                messages.success(request, f"Скидка обновлена для счета #{invoice.id}.")
+
+            elif action == "invoice_pay":
+                _ensure_perm(request.user, "billing.add_payment")
+                invoice = get_object_or_404(scoped_invoices_qs, pk=request.POST.get("invoice_id"))
+                if invoice.status not in {
+                    Invoice.InvoiceStatus.FORMED,
+                    Invoice.InvoiceStatus.POSTED,
+                    Invoice.InvoiceStatus.PAID,
+                }:
+                    raise ValidationError("Счет должен быть в статусе FORMED/POSTED/PAID")
+                amount = _parse_decimal(request.POST.get("amount"), "amount", allow_blank=False)
+                if amount <= 0:
+                    raise ValidationError("amount должен быть положительным")
+                method = (request.POST.get("method") or "").strip()
+                allowed_methods = {code for code, _label in Payment.PaymentMethod.choices}
+                if method not in allowed_methods:
+                    raise ValidationError("Некорректный метод оплаты")
+                payment = Payment.objects.create(
+                    invoice=invoice,
+                    method=method,
+                    amount=amount,
+                    external_id=(request.POST.get("external_id") or "").strip(),
+                )
+                _sync_invoice_payment_status(
+                    invoice=invoice,
+                    actor=request.user if request.user.is_authenticated else None,
+                )
+                messages.success(request, f"Платеж #{payment.id} добавлен в счет #{invoice.id}.")
+
+            elif action == "payment_adjust":
+                _ensure_perm(request.user, "billing.change_payment")
+                payment = get_object_or_404(
+                    Payment.objects.select_related("invoice"),
+                    pk=request.POST.get("payment_id"),
+                    invoice__in=scoped_invoices_qs,
+                )
+                adjustment_type = (request.POST.get("adjustment_type") or "").strip()
+                allowed_types = {code for code, _label in PaymentAdjustment.AdjustmentType.choices}
+                if adjustment_type not in allowed_types:
+                    raise ValidationError("Некорректный тип корректировки")
+                amount = _parse_decimal(request.POST.get("amount"), "amount", allow_blank=False)
+                if amount <= 0:
+                    raise ValidationError("amount должен быть положительным")
+                reason = (request.POST.get("reason") or "").strip()
+                if not reason:
+                    raise ValidationError("Укажите причину корректировки")
+                adjustment = PaymentAdjustment.objects.create(
+                    payment=payment,
+                    adjustment_type=adjustment_type,
+                    amount=amount,
+                    reason=reason,
+                    adjusted_by=request.user if request.user.is_authenticated else None,
+                    external_reference=(request.POST.get("external_reference") or "").strip(),
+                )
+                _sync_invoice_payment_status(
+                    invoice=payment.invoice,
+                    actor=request.user if request.user.is_authenticated else None,
+                )
+                messages.success(request, f"Корректировка #{adjustment.id} добавлена.")
+            else:
+                messages.error(request, "Неизвестное действие")
+        except (ValidationError, ValueError) as exc:
+            detail = exc.messages[0] if hasattr(exc, "messages") else str(exc)
+            messages.error(request, detail)
+        return _redirect_with_query("frontend:finance-board", status=status_filter)
+
+    queryset = scoped_invoices_qs.order_by("-created_at")
+    if status_filter:
+        queryset = queryset.filter(status=status_filter)
+    invoices = list(queryset[:60])
+
+    for invoice in invoices:
+        paid_total = sum((payment.amount for payment in invoice.payments.all()), Decimal("0"))
+        refunds = Decimal("0")
+        corrections = Decimal("0")
+        for payment in invoice.payments.all():
+            for adjustment in payment.adjustments.all():
+                if adjustment.adjustment_type == PaymentAdjustment.AdjustmentType.REFUND:
+                    refunds += adjustment.amount
+                else:
+                    corrections += adjustment.amount
+        invoice.ui_paid_total = paid_total
+        invoice.ui_refunds_total = refunds
+        invoice.ui_corrections_total = corrections
+        invoice.ui_net_paid = paid_total - abs(refunds) + corrections
+        invoice.ui_due_amount = max(invoice.total_amount - invoice.ui_net_paid, Decimal("0"))
+
+    return render(
+        request,
+        "frontend/finance_board.html",
+        {
+            "status_filter": status_filter,
+            "status_choices": list(Invoice.InvoiceStatus.choices),
+            "invoices": invoices,
+            "visits_without_invoice": list(
+                scoped_visits_qs.filter(invoice__isnull=True)
+                .exclude(status=Visit.VisitStatus.CANCELED)
+                .order_by("-created_at")[:120]
+            ),
+            "price_items": list(PriceItem.objects.filter(is_active=True).order_by("name")[:200]),
+            "discount_rules": list(
+                DiscountRule.objects.filter(is_active=True).order_by("name")[:120]
+            ),
+            "payment_methods": list(Payment.PaymentMethod.choices),
+            "adjustment_types": list(PaymentAdjustment.AdjustmentType.choices),
+            "can_create_invoice": request.user.has_perm("billing.add_invoice"),
+            "can_change_invoice": request.user.has_perm("billing.change_invoice"),
+            "can_add_line": request.user.has_perm("billing.add_invoiceline"),
+            "can_change_line": request.user.has_perm("billing.change_invoiceline"),
+            "can_add_payment": request.user.has_perm("billing.add_payment"),
+            "can_adjust_payment": request.user.has_perm("billing.change_payment"),
+        },
+    )
