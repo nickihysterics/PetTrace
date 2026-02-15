@@ -339,3 +339,297 @@ def role_cabinet_detail(request, role_key: str):
             "modules": _role_modules_for_user(request.user, role_key),
         },
     )
+
+
+def _scoped_clinical_documents(user):
+    queryset = ClinicalDocument.objects.select_related(
+        "pet",
+        "visit",
+        "visit__pet",
+        "visit__owner",
+        "lab_order",
+        "lab_order__visit",
+        "lab_order__visit__pet",
+        "uploaded_by",
+        "replaced_by",
+        "storage_policy",
+    )
+    if is_unrestricted_user(user):
+        return queryset
+
+    visit_docs = restrict_queryset_for_user_scope(
+        queryset=queryset.filter(visit__isnull=False),
+        user=user,
+        branch_field="visit__branch",
+        cabinet_field="visit__cabinet",
+        allow_unassigned=True,
+    )
+    lab_docs = restrict_queryset_for_user_scope(
+        queryset=queryset.filter(lab_order__isnull=False),
+        user=user,
+        branch_field="lab_order__visit__branch",
+        cabinet_field="lab_order__visit__cabinet",
+        allow_unassigned=True,
+    )
+    pet_docs = queryset.filter(visit__isnull=True, lab_order__isnull=True)
+    return queryset.filter(
+        Q(id__in=visit_docs.values("id"))
+        | Q(id__in=lab_docs.values("id"))
+        | Q(id__in=pet_docs.values("id"))
+    ).distinct()
+
+
+def _scoped_generated_documents(user):
+    queryset = GeneratedDocument.objects.select_related(
+        "template",
+        "visit",
+        "visit__pet",
+        "visit__owner",
+        "owner",
+        "pet",
+        "lab_order",
+        "lab_order__visit",
+        "generated_by",
+    )
+    if is_unrestricted_user(user):
+        return queryset
+
+    visit_docs = restrict_queryset_for_user_scope(
+        queryset=queryset.filter(visit__isnull=False),
+        user=user,
+        branch_field="visit__branch",
+        cabinet_field="visit__cabinet",
+        allow_unassigned=True,
+    )
+    lab_docs = restrict_queryset_for_user_scope(
+        queryset=queryset.filter(lab_order__isnull=False),
+        user=user,
+        branch_field="lab_order__visit__branch",
+        cabinet_field="lab_order__visit__cabinet",
+        allow_unassigned=True,
+    )
+    detached_docs = queryset.filter(visit__isnull=True, lab_order__isnull=True)
+    return queryset.filter(
+        Q(id__in=visit_docs.values("id"))
+        | Q(id__in=lab_docs.values("id"))
+        | Q(id__in=detached_docs.values("id"))
+    ).distinct()
+
+
+@login_required
+def documents_board(request):
+    _ensure_any_perm(
+        request.user,
+        [
+            "documents.view_clinicaldocument",
+            "documents.view_generateddocument",
+            "documents.view_documenttemplate",
+        ],
+    )
+
+    scoped_visits_qs = restrict_queryset_for_user_scope(
+        queryset=Visit.objects.select_related("pet", "owner", "branch", "cabinet"),
+        user=request.user,
+        branch_field="branch",
+        cabinet_field="cabinet",
+    )
+    scoped_orders_qs = restrict_queryset_for_user_scope(
+        queryset=LabOrder.objects.select_related("visit", "visit__pet", "visit__owner"),
+        user=request.user,
+        branch_field="visit__branch",
+        cabinet_field="visit__cabinet",
+    )
+    scoped_docs_qs = _scoped_clinical_documents(request.user)
+    scoped_generated_qs = _scoped_generated_documents(request.user)
+
+    query = (request.GET.get("q") or request.POST.get("q") or "").strip()
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        try:
+            if action == "upload_document":
+                _ensure_perm(request.user, "documents.add_clinicaldocument")
+                uploaded_file = request.FILES.get("file")
+                if uploaded_file is None:
+                    raise ValidationError("Файл не выбран")
+
+                target_kind = (request.POST.get("target_kind") or "").strip()
+                target_visit = None
+                target_pet = None
+                target_lab_order = None
+                if target_kind == "visit":
+                    target_visit = get_object_or_404(
+                        scoped_visits_qs, pk=request.POST.get("visit_id")
+                    )
+                elif target_kind == "pet":
+                    _ensure_perm(request.user, "pets.view_pet")
+                    target_pet = get_object_or_404(
+                        Pet.objects.select_related("owner"), pk=request.POST.get("pet_id")
+                    )
+                elif target_kind == "lab_order":
+                    target_lab_order = get_object_or_404(
+                        scoped_orders_qs, pk=request.POST.get("lab_order_id")
+                    )
+                else:
+                    raise ValidationError("Укажите сущность для привязки документа")
+
+                storage_policy = None
+                storage_policy_id = request.POST.get("storage_policy_id")
+                if storage_policy_id:
+                    storage_policy = get_object_or_404(
+                        DocumentStoragePolicy.objects.filter(is_active=True),
+                        pk=storage_policy_id,
+                    )
+                    max_size_bytes = storage_policy.max_file_size_mb * 1024 * 1024
+                    if getattr(uploaded_file, "size", 0) > max_size_bytes:
+                        limit_mb = storage_policy.max_file_size_mb
+                        raise ValidationError(
+                            f"Файл превышает лимит политики хранения: {limit_mb} MB"
+                        )
+
+                document = ClinicalDocument(
+                    document_type=request.POST.get("document_type")
+                    or ClinicalDocument.DocumentType.OTHER,
+                    title=(request.POST.get("title") or "").strip(),
+                    description=(request.POST.get("description") or "").strip(),
+                    file=uploaded_file,
+                    mime_type=(
+                        request.POST.get("mime_type") or getattr(uploaded_file, "content_type", "")
+                    ).strip(),
+                    file_size_bytes=getattr(uploaded_file, "size", 0),
+                    storage_policy=storage_policy,
+                    pet=target_pet,
+                    visit=target_visit,
+                    lab_order=target_lab_order,
+                    uploaded_by=request.user if request.user.is_authenticated else None,
+                )
+                document.full_clean()
+                document.save()
+                messages.success(request, f"Документ #{document.id} загружен.")
+
+            elif action == "replace_document":
+                _ensure_perm(request.user, "documents.change_clinicaldocument")
+                current_doc = get_object_or_404(
+                    scoped_docs_qs.filter(is_current=True),
+                    pk=request.POST.get("document_id"),
+                )
+                replacement_file = request.FILES.get("file")
+                if replacement_file is None:
+                    raise ValidationError("Для версии документа нужен новый файл")
+
+                replacement = ClinicalDocument(
+                    document_type=current_doc.document_type,
+                    title=(request.POST.get("title") or current_doc.title).strip(),
+                    description=(
+                        request.POST.get("description") or current_doc.description
+                    ).strip(),
+                    file=replacement_file,
+                    mime_type=(
+                        request.POST.get("mime_type")
+                        or getattr(replacement_file, "content_type", "")
+                        or current_doc.mime_type
+                    ).strip(),
+                    file_size_bytes=getattr(replacement_file, "size", 0),
+                    storage_policy=current_doc.storage_policy,
+                    pet=current_doc.pet,
+                    visit=current_doc.visit,
+                    lab_order=current_doc.lab_order,
+                    uploaded_by=request.user if request.user.is_authenticated else None,
+                )
+                current_doc.replace_with(
+                    new_document=replacement,
+                    actor=request.user if request.user.is_authenticated else None,
+                )
+                replacement.full_clean()
+                replacement.save()
+                messages.success(request, f"Создана новая версия документа #{replacement.id}.")
+
+            elif action == "generate_document":
+                _ensure_perm(request.user, "documents.view_documenttemplate")
+                template = get_object_or_404(
+                    DocumentTemplate.objects.filter(is_active=True),
+                    pk=request.POST.get("template_id"),
+                )
+                visit = None
+                owner = None
+                pet = None
+                lab_order = None
+
+                if request.POST.get("visit_id"):
+                    visit = get_object_or_404(scoped_visits_qs, pk=request.POST.get("visit_id"))
+                    owner = visit.owner
+                    pet = visit.pet
+
+                if request.POST.get("lab_order_id"):
+                    lab_order = get_object_or_404(
+                        scoped_orders_qs, pk=request.POST.get("lab_order_id")
+                    )
+                    if visit is None:
+                        visit = lab_order.visit
+                        owner = visit.owner
+                        pet = visit.pet
+
+                payload_raw = (request.POST.get("payload_json") or "").strip()
+                payload_data = json.loads(payload_raw) if payload_raw else {}
+                if not isinstance(payload_data, dict):
+                    raise ValidationError("payload_json должен быть JSON-объектом")
+
+                generated = generate_document_from_template(
+                    template=template,
+                    payload=payload_data,
+                    filename_prefix=template.code.lower(),
+                    generated_by=request.user if request.user.is_authenticated else None,
+                    visit=visit,
+                    owner=owner,
+                    pet=pet,
+                    lab_order=lab_order,
+                )
+                messages.success(request, f"Документ #{generated.id} сформирован.")
+            else:
+                messages.error(request, "Неизвестное действие")
+        except (ValidationError, json.JSONDecodeError) as exc:
+            detail = exc.messages[0] if hasattr(exc, "messages") else str(exc)
+            messages.error(request, detail)
+        return _redirect_with_query("frontend:documents-board", q=query)
+
+    if query:
+        scoped_docs_qs = scoped_docs_qs.filter(
+            Q(title__icontains=query)
+            | Q(description__icontains=query)
+            | Q(document_type__icontains=query)
+            | Q(pet__name__icontains=query)
+            | Q(visit__pet__name__icontains=query)
+            | Q(lab_order__visit__pet__name__icontains=query)
+        )
+        scoped_generated_qs = scoped_generated_qs.filter(
+            Q(template__name__icontains=query)
+            | Q(template__code__icontains=query)
+            | Q(pet__name__icontains=query)
+            | Q(visit__pet__name__icontains=query)
+            | Q(lab_order__visit__pet__name__icontains=query)
+        )
+
+    return render(
+        request,
+        "frontend/documents_board.html",
+        {
+            "query": query,
+            "documents": list(scoped_docs_qs.order_by("-created_at")[:80]),
+            "generated_documents": list(scoped_generated_qs.order_by("-generated_at")[:80]),
+            "can_upload_document": request.user.has_perm("documents.add_clinicaldocument"),
+            "can_replace_document": request.user.has_perm("documents.change_clinicaldocument"),
+            "can_generate_document": request.user.has_perm("documents.view_documenttemplate"),
+            "document_types": list(ClinicalDocument.DocumentType.choices),
+            "templates": list(
+                DocumentTemplate.objects.filter(is_active=True).order_by("name")[:80]
+            ),
+            "storage_policies": list(
+                DocumentStoragePolicy.objects.filter(is_active=True).order_by("name")
+            ),
+            "recent_visits": list(scoped_visits_qs.order_by("-created_at")[:60]),
+            "recent_lab_orders": list(scoped_orders_qs.order_by("-ordered_at")[:60]),
+            "pets_for_docs": list(Pet.objects.select_related("owner").order_by("-created_at")[:60])
+            if request.user.has_perm("pets.view_pet")
+            else [],
+        },
+    )
