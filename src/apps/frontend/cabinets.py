@@ -982,3 +982,195 @@ def hospitalization_board(request):
             "can_change_plan": request.user.has_perm("visits.change_hospitalprocedureplan"),
         },
     )
+
+
+@login_required
+def mar_board(request):
+    _ensure_perm(request.user, "visits.view_medicationadministration")
+    can_view_inventory_items = request.user.has_perm("inventory.view_inventoryitem")
+
+    status_filter = (request.GET.get("status") or request.POST.get("status_filter") or "").strip()
+    scoped_prescriptions_qs = restrict_queryset_for_user_scope(
+        queryset=Prescription.objects.select_related("visit", "visit__pet", "visit__owner"),
+        user=request.user,
+        branch_field="visit__branch",
+        cabinet_field="visit__cabinet",
+    )
+    scoped_administrations_qs = restrict_queryset_for_user_scope(
+        queryset=MedicationAdministration.objects.select_related(
+            "prescription",
+            "prescription__visit",
+            "prescription__visit__pet",
+            "prescription__visit__owner",
+            "given_by",
+            "inventory_item",
+            "batch",
+        ),
+        user=request.user,
+        branch_field="prescription__visit__branch",
+        cabinet_field="prescription__visit__cabinet",
+    )
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        try:
+            if action == "create_administration":
+                _ensure_perm(request.user, "visits.add_medicationadministration")
+                prescription = get_object_or_404(
+                    scoped_prescriptions_qs, pk=request.POST.get("prescription_id")
+                )
+                administration = MedicationAdministration(
+                    prescription=prescription,
+                    scheduled_at=_parse_datetime(request.POST.get("scheduled_at"), "scheduled_at")
+                    or timezone.now(),
+                    dose_amount=_parse_decimal(request.POST.get("dose_amount"), "dose_amount"),
+                    dose_unit=(request.POST.get("dose_unit") or "").strip(),
+                    route=(request.POST.get("route") or "").strip(),
+                    deviation_note=(request.POST.get("deviation_note") or "").strip(),
+                )
+                inventory_item_id = request.POST.get("inventory_item_id")
+                if inventory_item_id:
+                    if not can_view_inventory_items:
+                        raise PermissionDenied
+                    administration.inventory_item = get_object_or_404(
+                        InventoryItem.objects.filter(is_active=True),
+                        pk=inventory_item_id,
+                    )
+                administration.full_clean()
+                administration.save()
+                messages.success(request, f"Запись MAR #{administration.id} создана.")
+
+            elif action == "mark_given":
+                _ensure_perm(request.user, "visits.change_medicationadministration")
+                administration = get_object_or_404(
+                    scoped_administrations_qs, pk=request.POST.get("administration_id")
+                )
+                if administration.status != MedicationAdministration.AdministrationStatus.PLANNED:
+                    raise ValidationError(
+                        f"Нельзя отметить как введено в статусе {administration.status}"
+                    )
+
+                inventory_item_id = request.POST.get("inventory_item_id")
+                if inventory_item_id:
+                    if not can_view_inventory_items:
+                        raise PermissionDenied
+                    administration.inventory_item = get_object_or_404(
+                        InventoryItem.objects.filter(is_active=True),
+                        pk=inventory_item_id,
+                    )
+
+                quantity_written_off = _parse_decimal(
+                    request.POST.get("quantity_written_off"),
+                    "quantity_written_off",
+                )
+                if quantity_written_off is not None and quantity_written_off < 0:
+                    raise ValidationError("quantity_written_off не может быть отрицательным")
+
+                if (
+                    administration.inventory_item
+                    and quantity_written_off
+                    and quantity_written_off > 0
+                ):
+                    movements = write_off_inventory_item(
+                        item=administration.inventory_item,
+                        quantity=quantity_written_off,
+                        reason=f"Medication administration #{administration.id}",
+                        moved_by=request.user if request.user.is_authenticated else None,
+                        reference_type="MedicationAdministration",
+                        reference_id=str(administration.id),
+                    )
+                    administration.quantity_written_off = sum(
+                        (movement.quantity for movement in movements),
+                        Decimal("0"),
+                    )
+                    administration.write_off_note = (
+                        request.POST.get("write_off_note") or administration.write_off_note
+                    ).strip()
+                elif quantity_written_off is not None:
+                    administration.quantity_written_off = quantity_written_off
+
+                dose_amount = _parse_decimal(request.POST.get("dose_amount"), "dose_amount")
+                if dose_amount is not None:
+                    administration.dose_amount = dose_amount
+                if request.POST.get("dose_unit") not in (None, ""):
+                    administration.dose_unit = request.POST.get("dose_unit", "").strip()
+                if request.POST.get("route") not in (None, ""):
+                    administration.route = request.POST.get("route", "").strip()
+                if request.POST.get("deviation_note") not in (None, ""):
+                    administration.deviation_note = request.POST.get("deviation_note", "").strip()
+
+                administration.status = MedicationAdministration.AdministrationStatus.GIVEN
+                administration.given_at = timezone.now()
+                administration.given_by = request.user if request.user.is_authenticated else None
+                administration.save()
+                messages.success(request, f"MAR #{administration.id} отмечен как введенный.")
+
+            elif action == "mark_skipped":
+                _ensure_perm(request.user, "visits.change_medicationadministration")
+                administration = get_object_or_404(
+                    scoped_administrations_qs, pk=request.POST.get("administration_id")
+                )
+                if administration.status == MedicationAdministration.AdministrationStatus.GIVEN:
+                    raise ValidationError("Нельзя пропустить уже введенное назначение")
+                administration.status = MedicationAdministration.AdministrationStatus.SKIPPED
+                administration.deviation_note = (
+                    request.POST.get("reason") or administration.deviation_note
+                ).strip()
+                administration.save(update_fields=["status", "deviation_note", "updated_at"])
+                messages.success(request, f"MAR #{administration.id} отмечен как пропущенный.")
+
+            elif action == "mark_canceled":
+                _ensure_perm(request.user, "visits.change_medicationadministration")
+                administration = get_object_or_404(
+                    scoped_administrations_qs, pk=request.POST.get("administration_id")
+                )
+                if administration.status == MedicationAdministration.AdministrationStatus.GIVEN:
+                    raise ValidationError("Нельзя отменить уже введенное назначение")
+                administration.status = MedicationAdministration.AdministrationStatus.CANCELED
+                administration.deviation_note = (
+                    request.POST.get("reason") or administration.deviation_note
+                ).strip()
+                administration.save(update_fields=["status", "deviation_note", "updated_at"])
+                messages.success(request, f"MAR #{administration.id} отменен.")
+            else:
+                messages.error(request, "Неизвестное действие")
+        except ValidationError as exc:
+            detail = exc.messages[0] if hasattr(exc, "messages") else str(exc)
+            messages.error(request, detail)
+        return _redirect_with_query("frontend:mar-board", status=status_filter)
+
+    status_labels = dict(MedicationAdministration.AdministrationStatus.choices)
+    queryset = scoped_administrations_qs.order_by("scheduled_at", "created_at")
+    if status_filter:
+        queryset = queryset.filter(status=status_filter)
+    administrations = list(queryset[:120])
+
+    counts = {
+        code: scoped_administrations_qs.filter(status=code).count()
+        for code, _label in MedicationAdministration.AdministrationStatus.choices
+    }
+    status_cards = [
+        {"code": code, "label": label, "count": counts.get(code, 0)}
+        for code, label in MedicationAdministration.AdministrationStatus.choices
+    ]
+
+    return render(
+        request,
+        "frontend/mar_board.html",
+        {
+            "administrations": administrations,
+            "status_filter": status_filter,
+            "status_choices": list(MedicationAdministration.AdministrationStatus.choices),
+            "status_labels": status_labels,
+            "status_counts": counts,
+            "status_cards": status_cards,
+            "prescriptions": list(scoped_prescriptions_qs.order_by("-created_at")[:120]),
+            "inventory_items": (
+                list(InventoryItem.objects.filter(is_active=True).order_by("name")[:120])
+                if can_view_inventory_items
+                else []
+            ),
+            "can_create": request.user.has_perm("visits.add_medicationadministration"),
+            "can_change": request.user.has_perm("visits.change_medicationadministration"),
+        },
+    )
