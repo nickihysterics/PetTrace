@@ -754,3 +754,742 @@ class Command(BaseCommand):
         )
         if is_new:
             created["notifications"] += 1
+
+    def _bulk_visit_status(self, index: int) -> str:
+        cycle = index % 10
+        if cycle in {0, 1, 2, 3}:
+            return Visit.VisitStatus.CLOSED
+        if cycle in {4, 5}:
+            return Visit.VisitStatus.COMPLETED
+        if cycle in {6, 7}:
+            return Visit.VisitStatus.IN_PROGRESS
+        if cycle == 8:
+            return Visit.VisitStatus.WAITING
+        return Visit.VisitStatus.CANCELED
+
+    def _bulk_appointment_status(self, visit_status: str) -> str:
+        if visit_status in {Visit.VisitStatus.CLOSED, Visit.VisitStatus.COMPLETED}:
+            return Appointment.AppointmentStatus.COMPLETED
+        if visit_status == Visit.VisitStatus.IN_PROGRESS:
+            return Appointment.AppointmentStatus.IN_ROOM
+        if visit_status == Visit.VisitStatus.WAITING:
+            return Appointment.AppointmentStatus.CHECKED_IN
+        if visit_status == Visit.VisitStatus.CANCELED:
+            return Appointment.AppointmentStatus.CANCELED
+        return Appointment.AppointmentStatus.BOOKED
+
+    def _seed_bulk_demo_data(
+        self,
+        *,
+        users: dict,
+        facilities: dict,
+        created: Counter,
+        bulk_cases: int,
+        days: int,
+    ) -> None:
+        branch = facilities["branch"]
+        consult_cabinet = facilities["consult_cabinet"]
+        lab_cabinet = facilities["lab_cabinet"]
+
+        veterinarian = users["veterinarian"]
+        assistant = users["assistant"]
+        registrar = users["registrar"]
+        lab_technician = users.get("lab_technician") or assistant
+        cashier = users.get("cashier") or registrar
+        inventory_manager = users.get("inventory_manager") or assistant
+
+        consult_price, is_new = PriceItem.objects.get_or_create(
+            code="DEMO-BULK-CONSULT",
+            defaults={
+                "name": "Bulk consultation",
+                "amount": Decimal("2200.00"),
+                "currency": "RUB",
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["price_items"] += 1
+
+        procedure_price, is_new = PriceItem.objects.get_or_create(
+            code="DEMO-BULK-PROCEDURE",
+            defaults={
+                "name": "Bulk procedure package",
+                "amount": Decimal("1600.00"),
+                "currency": "RUB",
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["price_items"] += 1
+
+        lab_price, is_new = PriceItem.objects.get_or_create(
+            code="DEMO-BULK-LAB",
+            defaults={
+                "name": "Bulk lab package",
+                "amount": Decimal("1900.00"),
+                "currency": "RUB",
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["price_items"] += 1
+
+        bulk_item, is_new = InventoryItem.objects.get_or_create(
+            sku=DEMO_BULK_ITEM_SKU,
+            defaults={
+                "name": "Demo bulk EDTA tube 2ml",
+                "category": InventoryItem.Category.LAB,
+                "unit": "pcs",
+                "min_stock": Decimal("200.00"),
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["inventory_items"] += 1
+
+        bulk_batch, is_new = Batch.objects.get_or_create(
+            item=bulk_item,
+            lot_number=DEMO_BULK_BATCH_LOT,
+            defaults={
+                "expires_at": date(2028, 12, 31),
+                "quantity_received": Decimal("10000.00"),
+                "quantity_available": Decimal("10000.00"),
+                "supplier": "DemoBulkSupplier",
+            },
+        )
+        if is_new:
+            created["batches"] += 1
+
+        bulk_tube, is_new = Tube.objects.get_or_create(
+            code=DEMO_BULK_TUBE_CODE,
+            defaults={
+                "tube_type": Tube.TubeType.EDTA,
+                "lot_number": DEMO_BULK_BATCH_LOT,
+                "expires_at": date(2028, 12, 31),
+                "inventory_item": bulk_item,
+            },
+        )
+        if is_new:
+            created["tubes"] += 1
+        elif bulk_tube.inventory_item_id != bulk_item.id:
+            bulk_tube.inventory_item = bulk_item
+            bulk_tube.save(update_fields=["inventory_item", "updated_at"])
+
+        _, inbound_new = StockMovement.objects.get_or_create(
+            item=bulk_item,
+            batch=bulk_batch,
+            movement_type=StockMovement.MovementType.INBOUND,
+            reference_type="seed_demo_bulk",
+            reference_id="DEMO-BULK-INBOUND",
+            defaults={
+                "quantity": Decimal("10000.00"),
+                "reason": "Bulk demo initial stock",
+                "moved_by": inventory_manager,
+            },
+        )
+        if inbound_new:
+            created["stock_movements"] += 1
+
+        now = timezone.now()
+        today = timezone.localdate()
+        midnight = timezone.make_aware(datetime.combine(today, datetime.min.time()))
+
+        for index in range(1, bulk_cases + 1):
+            case_code = f"{index:05d}"
+            owner_phone = f"+79991{index:06d}"
+            owner, owner_new = Owner.objects.update_or_create(
+                phone=owner_phone,
+                defaults={
+                    "first_name": f"DemoOwner{case_code}",
+                    "last_name": "Bulk",
+                    "email": f"owner.bulk.{case_code}@pettrace.local",
+                    "address": f"Demo City, Bulk Avenue {index}",
+                    "notes": f"{DEMO_BULK_MARKER} Owner {case_code}",
+                    "discount_percent": Decimal(str(index % 12)),
+                    "is_blacklisted": False,
+                    "preferred_branch": branch,
+                },
+            )
+            if owner_new:
+                created["owners"] += 1
+
+            consent, consent_new = ConsentDocument.objects.get_or_create(
+                owner=owner,
+                consent_type=ConsentDocument.ConsentType.PERSONAL_DATA,
+                defaults={"accepted_at": now - timedelta(days=index % days)},
+            )
+            if consent_new:
+                created["consents"] += 1
+            elif consent.revoked_at is not None:
+                consent.revoked_at = None
+                consent.save(update_fields=["revoked_at", "updated_at"])
+
+            species = Pet.Species.DOG if index % 2 == 0 else Pet.Species.CAT
+            pet, pet_new = Pet.objects.update_or_create(
+                microchip_id=f"91{index:013d}",
+                defaults={
+                    "owner": owner,
+                    "name": f"DemoPet{case_code}",
+                    "species": species,
+                    "breed": "Mixed",
+                    "sex": Pet.Sex.MALE if index % 3 else Pet.Sex.FEMALE,
+                    "birth_date": date(2019 + (index % 5), ((index % 12) + 1), ((index % 27) + 1)),
+                    "weight_kg": Decimal("3.50") + Decimal(str((index % 70) / 10)),
+                    "allergies": "" if index % 8 else "Protein intolerance",
+                    "vaccination_notes": "Vaccines current",
+                    "insurance_number": f"DEMO-BULK-INS-{case_code}",
+                    "status": Pet.PetStatus.ACTIVE,
+                },
+            )
+            if pet_new:
+                created["pets"] += 1
+
+            visit_day = index % days
+            visit_start = midnight - timedelta(days=visit_day) + timedelta(
+                hours=8 + (index % 10),
+                minutes=(index * 11) % 60,
+            )
+            visit_status = self._bulk_visit_status(index)
+            visit_started = visit_start + timedelta(minutes=10)
+            visit_ended = None
+            if visit_status in {
+                Visit.VisitStatus.COMPLETED,
+                Visit.VisitStatus.CLOSED,
+                Visit.VisitStatus.CANCELED,
+            }:
+                visit_ended = visit_start + timedelta(minutes=55)
+
+            visit, visit_new = Visit.objects.update_or_create(
+                owner=owner,
+                pet=pet,
+                chief_complaint=f"{DEMO_BULK_MARKER} Case {case_code}",
+                defaults={
+                    "veterinarian": veterinarian,
+                    "assistant": assistant,
+                    "status": visit_status,
+                    "branch": branch,
+                    "cabinet": consult_cabinet,
+                    "room": consult_cabinet.code,
+                    "scheduled_at": visit_start,
+                    "started_at": visit_started
+                    if visit_status
+                    in {
+                        Visit.VisitStatus.IN_PROGRESS,
+                        Visit.VisitStatus.COMPLETED,
+                        Visit.VisitStatus.CLOSED,
+                        Visit.VisitStatus.CANCELED,
+                    }
+                    else None,
+                    "ended_at": visit_ended,
+                    "anamnesis": "Bulk demo anamnesis",
+                    "physical_exam": "Bulk demo physical exam",
+                    "diagnosis_summary": "Bulk demo diagnosis summary",
+                    "recommendations": "Bulk demo recommendations",
+                },
+            )
+            if visit_new:
+                created["visits"] += 1
+
+            appointment_status = self._bulk_appointment_status(visit_status)
+            appointment, appointment_new = Appointment.objects.update_or_create(
+                owner=owner,
+                pet=pet,
+                start_at=visit_start,
+                defaults={
+                    "veterinarian": veterinarian,
+                    "created_by": registrar,
+                    "service_type": "Bulk consultation",
+                    "branch": branch,
+                    "cabinet": consult_cabinet,
+                    "room": consult_cabinet.code,
+                    "notes": f"{DEMO_BULK_MARKER} Appointment {case_code}",
+                    "duration_minutes": 30,
+                    "end_at": visit_start + timedelta(minutes=30),
+                    "queue_number": (index % 60) + 1,
+                    "checked_in_at": visit_start + timedelta(minutes=5)
+                    if appointment_status
+                    in {
+                        Appointment.AppointmentStatus.CHECKED_IN,
+                        Appointment.AppointmentStatus.IN_ROOM,
+                        Appointment.AppointmentStatus.COMPLETED,
+                    }
+                    else None,
+                    "completed_at": visit_ended
+                    if appointment_status in {Appointment.AppointmentStatus.COMPLETED}
+                    else None,
+                    "status": appointment_status,
+                    "visit": visit,
+                },
+            )
+            if appointment_new:
+                created["appointments"] += 1
+
+            if visit_status != Visit.VisitStatus.CANCELED:
+                _, diagnosis_new = Diagnosis.objects.update_or_create(
+                    visit=visit,
+                    title=f"{DEMO_BULK_MARKER} Diagnosis",
+                    defaults={
+                        "code": "D-BULK",
+                        "description": f"Bulk diagnosis case {case_code}",
+                        "is_primary": True,
+                    },
+                )
+                if diagnosis_new:
+                    created["diagnoses"] += 1
+
+                _, observation_new = Observation.objects.update_or_create(
+                    visit=visit,
+                    name="Respiratory rate",
+                    defaults={
+                        "value": str(18 + (index % 10)),
+                        "unit": "rpm",
+                        "notes": f"{DEMO_BULK_MARKER} observation",
+                    },
+                )
+                if observation_new:
+                    created["observations"] += 1
+
+                _, prescription_new = Prescription.objects.update_or_create(
+                    visit=visit,
+                    medication_name="BulkSupport",
+                    defaults={
+                        "dosage": f"{1 + (index % 3)} tablet",
+                        "frequency": "BID",
+                        "duration_days": 5 + (index % 3),
+                        "route": "oral",
+                        "warnings": "With food",
+                    },
+                )
+                if prescription_new:
+                    created["prescriptions"] += 1
+
+                _, procedure_new = ProcedureOrder.objects.update_or_create(
+                    visit=visit,
+                    name="Bulk infusion",
+                    defaults={
+                        "instructions": "500 ml over 2h",
+                        "status": ProcedureOrder.ProcedureStatus.DONE
+                        if visit_status in {Visit.VisitStatus.CLOSED, Visit.VisitStatus.COMPLETED}
+                        else ProcedureOrder.ProcedureStatus.IN_PROGRESS,
+                        "performed_by": assistant,
+                        "performed_at": visit_start + timedelta(minutes=40)
+                        if visit_status in {Visit.VisitStatus.CLOSED, Visit.VisitStatus.COMPLETED}
+                        else None,
+                    },
+                )
+                if procedure_new:
+                    created["procedures"] += 1
+
+            lab_order = None
+            if visit_status != Visit.VisitStatus.CANCELED and index % 3 != 0:
+                done_lab = (
+                    visit_status in {Visit.VisitStatus.CLOSED, Visit.VisitStatus.COMPLETED}
+                    and index % 2 == 0
+                )
+                lab_status = (
+                    LabOrder.LabOrderStatus.DONE
+                    if done_lab
+                    else LabOrder.LabOrderStatus.IN_PROCESS
+                )
+                lab_order, lab_order_new = LabOrder.objects.update_or_create(
+                    visit=visit,
+                    notes=f"{DEMO_BULK_MARKER} Lab order {case_code}",
+                    defaults={
+                        "ordered_by": veterinarian,
+                        "status": lab_status,
+                        "ordered_at": visit_start + timedelta(minutes=15),
+                        "completed_at": visit_start + timedelta(minutes=95) if done_lab else None,
+                        "sla_minutes": 120,
+                    },
+                )
+                if lab_order_new:
+                    created["lab_orders"] += 1
+
+                cbc_status = (
+                    LabTest.LabTestStatus.DONE
+                    if done_lab
+                    else LabTest.LabTestStatus.IN_PROCESS
+                )
+                cbc_test, cbc_new = LabTest.objects.update_or_create(
+                    lab_order=lab_order,
+                    code="CBC",
+                    defaults={
+                        "name": "Complete blood count",
+                        "status": cbc_status,
+                        "specimen_type": "blood",
+                        "turnaround_minutes": 45,
+                    },
+                )
+                if cbc_new:
+                    created["lab_tests"] += 1
+
+                bio_status = (
+                    LabTest.LabTestStatus.DONE
+                    if done_lab
+                    else LabTest.LabTestStatus.PLANNED
+                )
+                bio_test, bio_new = LabTest.objects.update_or_create(
+                    lab_order=lab_order,
+                    code="BIO",
+                    defaults={
+                        "name": "Biochemistry panel",
+                        "status": bio_status,
+                        "specimen_type": "blood",
+                        "turnaround_minutes": 60,
+                    },
+                )
+                if bio_new:
+                    created["lab_tests"] += 1
+
+                specimen_status = (
+                    Specimen.SpecimenStatus.DONE
+                    if done_lab
+                    else Specimen.SpecimenStatus.IN_PROCESS
+                )
+                specimen, specimen_new = Specimen.objects.update_or_create(
+                    lab_order=lab_order,
+                    specimen_type="blood",
+                    defaults={
+                        "status": specimen_status,
+                        "collected_by": assistant,
+                        "collected_at": visit_start + timedelta(minutes=20),
+                        "received_at": visit_start + timedelta(minutes=30),
+                        "in_process_at": visit_start + timedelta(minutes=45),
+                        "done_at": visit_start + timedelta(minutes=90) if done_lab else None,
+                        "collection_room": lab_cabinet.code,
+                    },
+                )
+                if specimen_new:
+                    created["specimens"] += 1
+
+                _, specimen_tube_new = SpecimenTube.objects.get_or_create(
+                    specimen=specimen,
+                    tube=bulk_tube,
+                    defaults={"quantity": 1},
+                )
+                if specimen_tube_new:
+                    created["specimen_tubes"] += 1
+
+                _, label_new = ContainerLabel.objects.update_or_create(
+                    specimen=specimen,
+                    defaults={
+                        "label_value": f"bulk-specimen:{specimen.public_id}",
+                        "printed_at": visit_start + timedelta(minutes=21),
+                    },
+                )
+                if label_new:
+                    created["labels"] += 1
+
+                _, event_new = SpecimenEvent.objects.get_or_create(
+                    specimen=specimen,
+                    to_status=specimen_status,
+                    notes=f"{DEMO_BULK_MARKER} event {case_code}",
+                    defaults={
+                        "from_status": Specimen.SpecimenStatus.PLANNED,
+                        "actor": assistant,
+                        "location": lab_cabinet.code,
+                        "event_at": visit_start + timedelta(minutes=22),
+                    },
+                )
+                if event_new:
+                    created["specimen_events"] += 1
+
+                flag = LabResultValue.Flag.NORMAL
+                if index % 17 == 0:
+                    flag = LabResultValue.Flag.CRITICAL
+                elif index % 7 == 0:
+                    flag = LabResultValue.Flag.HIGH
+
+                _, result_new = LabResultValue.objects.update_or_create(
+                    lab_test=cbc_test,
+                    parameter_name="WBC",
+                    defaults={
+                        "value": str(6 + (index % 13)),
+                        "unit": "10^9/L",
+                        "reference_range": "6-17",
+                        "flag": flag,
+                        "comment": f"{DEMO_BULK_MARKER} result {case_code}",
+                        "approved_by": lab_technician if done_lab else None,
+                        "approved_at": visit_start + timedelta(minutes=95) if done_lab else None,
+                    },
+                )
+                if result_new:
+                    created["lab_results"] += 1
+
+                _, bio_result_new = LabResultValue.objects.update_or_create(
+                    lab_test=bio_test,
+                    parameter_name="ALT",
+                    defaults={
+                        "value": str(35 + (index % 40)),
+                        "unit": "U/L",
+                        "reference_range": "20-100",
+                        "flag": LabResultValue.Flag.NORMAL,
+                        "comment": f"{DEMO_BULK_MARKER} bio result {case_code}",
+                        "approved_by": lab_technician if done_lab else None,
+                        "approved_at": visit_start + timedelta(minutes=95) if done_lab else None,
+                    },
+                )
+                if bio_result_new:
+                    created["lab_results"] += 1
+
+                movement, movement_new = StockMovement.objects.get_or_create(
+                    item=bulk_item,
+                    batch=bulk_batch,
+                    movement_type=StockMovement.MovementType.WRITE_OFF,
+                    reference_type="specimen_tube",
+                    reference_id=f"DEMO-BULK-SPECIMEN-{specimen.id}",
+                    defaults={
+                        "quantity": Decimal("1.00"),
+                        "reason": "Bulk demo specimen collection",
+                        "moved_by": assistant,
+                    },
+                )
+                if movement_new:
+                    created["stock_movements"] += 1
+                    if bulk_batch.quantity_available >= movement.quantity:
+                        bulk_batch.quantity_available -= movement.quantity
+                        bulk_batch.save(update_fields=["quantity_available", "updated_at"])
+
+            if visit_status != Visit.VisitStatus.CANCELED:
+                invoice, invoice_new = Invoice.objects.get_or_create(
+                    visit=visit,
+                    defaults={
+                        "status": Invoice.InvoiceStatus.DRAFT,
+                        "discount_percent": owner.discount_percent,
+                    },
+                )
+                if invoice_new:
+                    created["invoices"] += 1
+
+                line_specs = [
+                    ("Bulk consultation", consult_price, Decimal("1.00")),
+                    ("Bulk procedure package", procedure_price, Decimal("1.00")),
+                ]
+                if lab_order is not None:
+                    line_specs.append(("Bulk lab package", lab_price, Decimal("1.00")))
+
+                for description, price_item, quantity in line_specs:
+                    _, line_new = InvoiceLine.objects.get_or_create(
+                        invoice=invoice,
+                        description=description,
+                        defaults={
+                            "price_item": price_item,
+                            "quantity": quantity,
+                            "unit_price": price_item.amount,
+                            "line_total": quantity * price_item.amount,
+                        },
+                    )
+                    if line_new:
+                        created["invoice_lines"] += 1
+
+                invoice.discount_percent = owner.discount_percent
+                invoice.recalculate_totals()
+                invoice.status = Invoice.InvoiceStatus.POSTED
+                invoice.formed_at = visit_start + timedelta(hours=1, minutes=10)
+                invoice.posted_at = visit_start + timedelta(hours=1, minutes=15)
+                invoice.save(
+                    update_fields=[
+                        "discount_percent",
+                        "subtotal_amount",
+                        "total_amount",
+                        "status",
+                        "formed_at",
+                        "posted_at",
+                        "updated_at",
+                    ]
+                )
+                Invoice.objects.filter(id=invoice.id).update(
+                    created_at=visit_start + timedelta(hours=1),
+                )
+
+                should_be_paid = visit_status in {
+                    Visit.VisitStatus.CLOSED,
+                    Visit.VisitStatus.COMPLETED,
+                }
+                should_be_partial = visit_status in {
+                    Visit.VisitStatus.IN_PROGRESS,
+                    Visit.VisitStatus.WAITING,
+                } and index % 2 == 0
+
+                payment_amount = Decimal("0")
+                if should_be_paid:
+                    payment_amount = invoice.total_amount
+                elif should_be_partial:
+                    payment_amount = (invoice.total_amount / Decimal("2")).quantize(Decimal("0.01"))
+
+                payment = None
+                if payment_amount > 0:
+                    payment, payment_new = Payment.objects.update_or_create(
+                        invoice=invoice,
+                        external_id=f"DEMO-BULK-PAY-{case_code}",
+                        defaults={
+                            "method": Payment.PaymentMethod.CARD
+                            if index % 2
+                            else Payment.PaymentMethod.CASH,
+                            "amount": payment_amount,
+                            "paid_at": visit_start + timedelta(hours=1, minutes=30),
+                        },
+                    )
+                    if payment_new:
+                        created["payments"] += 1
+
+                if payment and should_be_paid and payment.amount >= invoice.total_amount:
+                    if invoice.status != Invoice.InvoiceStatus.PAID:
+                        invoice.status = Invoice.InvoiceStatus.PAID
+                        invoice.save(update_fields=["status", "updated_at"])
+
+                if payment and payment.amount > 0 and index % 19 == 0:
+                    refund_amount = (payment.amount * Decimal("0.10")).quantize(Decimal("0.01"))
+                    _, adjustment_new = PaymentAdjustment.objects.update_or_create(
+                        payment=payment,
+                        adjustment_type=PaymentAdjustment.AdjustmentType.REFUND,
+                        reason=f"{DEMO_BULK_MARKER} refund {case_code}",
+                        defaults={
+                            "amount": refund_amount,
+                            "adjusted_by": cashier,
+                            "adjusted_at": visit_start + timedelta(hours=2),
+                            "external_reference": f"DEMO-BULK-REF-{case_code}",
+                        },
+                    )
+                    if adjustment_new:
+                        created["payment_adjustments"] += 1
+                elif payment and payment.amount > 0 and index % 23 == 0:
+                    correction_amount = (payment.amount * Decimal("0.05")).quantize(Decimal("0.01"))
+                    _, adjustment_new = PaymentAdjustment.objects.update_or_create(
+                        payment=payment,
+                        adjustment_type=PaymentAdjustment.AdjustmentType.CORRECTION,
+                        reason=f"{DEMO_BULK_MARKER} correction {case_code}",
+                        defaults={
+                            "amount": correction_amount,
+                            "adjusted_by": cashier,
+                            "adjusted_at": visit_start + timedelta(hours=2),
+                            "external_reference": f"DEMO-BULK-COR-{case_code}",
+                        },
+                    )
+                    if adjustment_new:
+                        created["payment_adjustments"] += 1
+
+            task_status = (
+                Task.TaskStatus.DONE
+                if visit_status in {Visit.VisitStatus.CLOSED, Visit.VisitStatus.COMPLETED}
+                else Task.TaskStatus.TODO
+            )
+            _, task_new = Task.objects.update_or_create(
+                title=f"{DEMO_BULK_MARKER} Follow-up {case_code}",
+                visit=visit,
+                defaults={
+                    "description": "Bulk demo follow-up task",
+                    "task_type": Task.TaskType.FOLLOW_UP,
+                    "status": task_status,
+                    "priority": Task.Priority.MEDIUM if index % 4 else Task.Priority.HIGH,
+                    "lab_order": lab_order,
+                    "assigned_to": assistant if index % 2 else veterinarian,
+                    "due_at": visit_start + timedelta(days=1),
+                    "completed_at": visit_start + timedelta(hours=2)
+                    if task_status == Task.TaskStatus.DONE
+                    else None,
+                },
+            )
+            if task_new:
+                created["tasks"] += 1
+
+            if index % 8 == 0:
+                _, notification_new = Notification.objects.update_or_create(
+                    recipient=veterinarian,
+                    title=f"{DEMO_BULK_MARKER} Lab update {case_code}",
+                    defaults={
+                        "channel": Notification.Channel.IN_APP,
+                        "body": "Bulk demo lab notification",
+                        "payload": {"visit_id": visit.id},
+                        "status": Notification.DeliveryStatus.PENDING,
+                    },
+                )
+                if notification_new:
+                    created["notifications"] += 1
+
+    def _reset_demo_data(self):
+        Notification.objects.filter(title__startswith=DEMO_BULK_MARKER).delete()
+        Task.objects.filter(title__startswith=DEMO_BULK_MARKER).delete()
+        Invoice.objects.filter(visit__chief_complaint__startswith=DEMO_BULK_MARKER).delete()
+        LabOrder.objects.filter(notes__startswith=DEMO_BULK_MARKER).delete()
+        Appointment.objects.filter(notes__startswith=DEMO_BULK_MARKER).delete()
+        ProcedureOrder.objects.filter(visit__chief_complaint__startswith=DEMO_BULK_MARKER).delete()
+        Prescription.objects.filter(visit__chief_complaint__startswith=DEMO_BULK_MARKER).delete()
+        Observation.objects.filter(visit__chief_complaint__startswith=DEMO_BULK_MARKER).delete()
+        Diagnosis.objects.filter(visit__chief_complaint__startswith=DEMO_BULK_MARKER).delete()
+        Visit.objects.filter(chief_complaint__startswith=DEMO_BULK_MARKER).delete()
+        ConsentDocument.objects.filter(owner__notes__startswith=DEMO_BULK_MARKER).delete()
+        Pet.objects.filter(insurance_number__startswith="DEMO-BULK-INS-").delete()
+        Owner.objects.filter(notes__startswith=DEMO_BULK_MARKER).delete()
+        StockMovement.objects.filter(reference_id__startswith="DEMO-BULK-").delete()
+        StockMovement.objects.filter(reference_type="seed_demo_bulk").delete()
+        SpecimenTube.objects.filter(tube__code=DEMO_BULK_TUBE_CODE).delete()
+        Tube.objects.filter(code=DEMO_BULK_TUBE_CODE).delete()
+        Batch.objects.filter(lot_number=DEMO_BULK_BATCH_LOT).delete()
+        InventoryItem.objects.filter(sku=DEMO_BULK_ITEM_SKU).delete()
+        PriceItem.objects.filter(code__startswith="DEMO-BULK-").delete()
+
+        Payment.objects.filter(external_id="DEMO-PAY-0001").delete()
+        InvoiceLine.objects.filter(
+            description__in=["Primary consultation", "GI lab package"]
+        ).delete()
+        PriceItem.objects.filter(code__startswith="DEMO-").delete()
+        SpecimenTube.objects.filter(tube__code="DEMO-EDTA-2ML-001").delete()
+        Tube.objects.filter(code="DEMO-EDTA-2ML-001").delete()
+        StockMovement.objects.filter(batch__lot_number="LOT-DEMO-EDTA-2026").delete()
+        StockMovement.objects.filter(item__sku="DEMO-EDTA-2ML").delete()
+        StockMovement.objects.filter(reference_type="seed_demo").delete()
+        Batch.objects.filter(lot_number="LOT-DEMO-EDTA-2026").delete()
+        InventoryItem.objects.filter(sku="DEMO-EDTA-2ML").delete()
+        Notification.objects.filter(title__startswith="Demo:").delete()
+        Task.objects.filter(title="Repeat blood collection in 24h").delete()
+        LabResultValue.objects.filter(lab_test__lab_order__notes__startswith=DEMO_MARKER).delete()
+        SpecimenEvent.objects.filter(notes__startswith=DEMO_MARKER).delete()
+        ContainerLabel.objects.filter(label_value__startswith="specimen:").delete()
+        Specimen.objects.filter(lab_order__notes__startswith=DEMO_MARKER).delete()
+        LabTest.objects.filter(lab_order__notes__startswith=DEMO_MARKER).delete()
+        LabOrder.objects.filter(notes__startswith=DEMO_MARKER).delete()
+        Appointment.objects.filter(pet__microchip_id=DEMO_MICROCHIP).delete()
+        Appointment.objects.filter(notes__startswith=DEMO_MARKER).delete()
+        ProcedureOrder.objects.filter(visit__chief_complaint__startswith=DEMO_MARKER).delete()
+        Prescription.objects.filter(visit__chief_complaint__startswith=DEMO_MARKER).delete()
+        Observation.objects.filter(visit__chief_complaint__startswith=DEMO_MARKER).delete()
+        Diagnosis.objects.filter(visit__chief_complaint__startswith=DEMO_MARKER).delete()
+        Visit.objects.filter(pet__microchip_id=DEMO_MICROCHIP).delete()
+        Visit.objects.filter(chief_complaint__startswith=DEMO_MARKER).delete()
+        Pet.objects.filter(microchip_id=DEMO_MICROCHIP).delete()
+        ConsentDocument.objects.filter(owner__phone=DEMO_OWNER_PHONE).delete()
+        Owner.objects.filter(phone=DEMO_OWNER_PHONE).delete()
+
+        User = get_user_model()
+        demo_emails = [
+            "registrar@pettrace.local",
+            "vet@pettrace.local",
+            "assistant@pettrace.local",
+            "lab@pettrace.local",
+            "inventory@pettrace.local",
+            "cashier@pettrace.local",
+        ]
+        demo_user_ids = list(
+            User.objects.filter(email__in=demo_emails).values_list("id", flat=True)
+        )
+        if demo_user_ids:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT to_regclass('public.token_blacklist_outstandingtoken')")
+                has_token_table = cursor.fetchone()[0] is not None
+                if has_token_table:
+                    cursor.execute(
+                        """
+                        DELETE FROM token_blacklist_blacklistedtoken
+                        WHERE token_id IN (
+                            SELECT id FROM token_blacklist_outstandingtoken WHERE user_id = ANY(%s)
+                        )
+                        """,
+                        [demo_user_ids],
+                    )
+                    cursor.execute(
+                        "DELETE FROM token_blacklist_outstandingtoken WHERE user_id = ANY(%s)",
+                        [demo_user_ids],
+                    )
+
+        User.objects.filter(email__in=demo_emails).delete()
