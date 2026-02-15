@@ -439,3 +439,318 @@ class Command(BaseCommand):
                     "updated_at",
                 ]
             )
+
+    def _seed_labs(self, visit: Visit, users: dict, created: Counter):
+        lab_order, is_new = LabOrder.objects.get_or_create(
+            visit=visit,
+            notes=f"{DEMO_MARKER} GI baseline check",
+            defaults={
+                "ordered_by": users["veterinarian"],
+                "status": LabOrder.LabOrderStatus.IN_PROCESS,
+                "ordered_at": DEMO_DATETIME + timedelta(minutes=20),
+                "sla_minutes": 90,
+            },
+        )
+        if is_new:
+            created["lab_orders"] += 1
+
+        cbc_test, is_new = LabTest.objects.get_or_create(
+            lab_order=lab_order,
+            code="CBC",
+            defaults={
+                "name": "Complete blood count",
+                "status": LabTest.LabTestStatus.IN_PROCESS,
+                "specimen_type": "blood",
+                "turnaround_minutes": 45,
+            },
+        )
+        if is_new:
+            created["lab_tests"] += 1
+
+        _, is_new = LabTest.objects.get_or_create(
+            lab_order=lab_order,
+            code="BIO",
+            defaults={
+                "name": "Biochemistry panel",
+                "status": LabTest.LabTestStatus.PLANNED,
+                "specimen_type": "blood",
+                "turnaround_minutes": 60,
+            },
+        )
+        if is_new:
+            created["lab_tests"] += 1
+
+        specimen, is_new = Specimen.objects.get_or_create(
+            lab_order=lab_order,
+            specimen_type="blood",
+            defaults={
+                "status": Specimen.SpecimenStatus.COLLECTED,
+                "collected_by": users["assistant"],
+                "collected_at": DEMO_DATETIME + timedelta(minutes=30),
+                "collection_room": "LAB-1",
+            },
+        )
+        if is_new:
+            created["specimens"] += 1
+
+        tube, is_new = Tube.objects.get_or_create(
+            code="DEMO-EDTA-2ML-001",
+            defaults={
+                "tube_type": Tube.TubeType.EDTA,
+                "lot_number": "LOT-DEMO-EDTA-2026",
+                "expires_at": date(2027, 12, 31),
+            },
+        )
+        if is_new:
+            created["tubes"] += 1
+
+        _, is_new = SpecimenTube.objects.get_or_create(
+            specimen=specimen,
+            tube=tube,
+            defaults={"quantity": 1},
+        )
+        if is_new:
+            created["specimen_tubes"] += 1
+
+        _, is_new = ContainerLabel.objects.get_or_create(
+            specimen=specimen,
+            defaults={
+                "label_value": f"specimen:{specimen.public_id}",
+                "printed_at": DEMO_DATETIME + timedelta(minutes=31),
+            },
+        )
+        if is_new:
+            created["labels"] += 1
+
+        _, is_new = SpecimenEvent.objects.get_or_create(
+            specimen=specimen,
+            to_status=Specimen.SpecimenStatus.COLLECTED,
+            notes=f"{DEMO_MARKER} specimen collected",
+            defaults={
+                "from_status": Specimen.SpecimenStatus.PLANNED,
+                "actor": users["assistant"],
+                "location": "LAB-1",
+                "event_at": DEMO_DATETIME + timedelta(minutes=30),
+            },
+        )
+        if is_new:
+            created["specimen_events"] += 1
+
+        _, is_new = LabResultValue.objects.update_or_create(
+            lab_test=cbc_test,
+            parameter_name="WBC",
+            defaults={
+                "value": "12.1",
+                "unit": "10^9/L",
+                "reference_range": "6.0-17.0",
+                "flag": LabResultValue.Flag.NORMAL,
+                "comment": "Within expected range",
+            },
+        )
+        if is_new:
+            created["lab_results"] += 1
+
+        return lab_order
+
+    def _seed_inventory(self, lab_order: LabOrder, users: dict, created: Counter):
+        item, is_new = InventoryItem.objects.get_or_create(
+            sku="DEMO-EDTA-2ML",
+            defaults={
+                "name": "EDTA tube 2ml",
+                "category": InventoryItem.Category.LAB,
+                "unit": "pcs",
+                "min_stock": Decimal("20.00"),
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["inventory_items"] += 1
+
+        batch, is_new = Batch.objects.get_or_create(
+            item=item,
+            lot_number="LOT-DEMO-EDTA-2026",
+            defaults={
+                "expires_at": date(2027, 12, 31),
+                "quantity_received": Decimal("200.00"),
+                "quantity_available": Decimal("200.00"),
+                "supplier": "DemoVetSupply",
+            },
+        )
+        if is_new:
+            created["batches"] += 1
+
+        tube = Tube.objects.filter(code="DEMO-EDTA-2ML-001").first()
+        if tube and tube.inventory_item_id != item.id:
+            tube.inventory_item = item
+            tube.save(update_fields=["inventory_item", "updated_at"])
+
+        _, is_new = StockMovement.objects.get_or_create(
+            item=item,
+            batch=batch,
+            movement_type=StockMovement.MovementType.INBOUND,
+            reference_type="seed_demo",
+            reference_id="DEMO-INBOUND-1",
+            defaults={
+                "quantity": Decimal("200.00"),
+                "reason": "Demo initial stock",
+                "moved_by": users["registrar"],
+            },
+        )
+        if is_new:
+            created["stock_movements"] += 1
+
+        write_off, is_new = StockMovement.objects.get_or_create(
+            item=item,
+            batch=batch,
+            movement_type=StockMovement.MovementType.WRITE_OFF,
+            reference_type="seed_demo",
+            reference_id=f"DEMO-LABORDER-{lab_order.id}",
+            defaults={
+                "quantity": Decimal("1.00"),
+                "reason": "Demo specimen collection",
+                "moved_by": users["assistant"],
+            },
+        )
+        if is_new:
+            created["stock_movements"] += 1
+            if batch.quantity_available >= write_off.quantity:
+                batch.quantity_available -= write_off.quantity
+                batch.save(update_fields=["quantity_available", "updated_at"])
+
+    def _seed_billing(self, visit: Visit, owner: Owner, created: Counter):
+        consult, is_new = PriceItem.objects.get_or_create(
+            code="DEMO-CONSULT-PRIMARY",
+            defaults={
+                "name": "Primary consultation",
+                "amount": Decimal("2500.00"),
+                "currency": "RUB",
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["price_items"] += 1
+
+        labs_package, is_new = PriceItem.objects.get_or_create(
+            code="DEMO-LAB-GI",
+            defaults={
+                "name": "GI lab package",
+                "amount": Decimal("1800.00"),
+                "currency": "RUB",
+                "is_active": True,
+            },
+        )
+        if is_new:
+            created["price_items"] += 1
+
+        invoice, is_new = Invoice.objects.get_or_create(
+            visit=visit,
+            defaults={
+                "status": Invoice.InvoiceStatus.DRAFT,
+                "discount_percent": owner.discount_percent,
+            },
+        )
+        if is_new:
+            created["invoices"] += 1
+
+        _, is_new = InvoiceLine.objects.get_or_create(
+            invoice=invoice,
+            description="Primary consultation",
+            defaults={
+                "price_item": consult,
+                "quantity": Decimal("1.00"),
+                "unit_price": consult.amount,
+                "line_total": consult.amount,
+            },
+        )
+        if is_new:
+            created["invoice_lines"] += 1
+
+        _, is_new = InvoiceLine.objects.get_or_create(
+            invoice=invoice,
+            description="GI lab package",
+            defaults={
+                "price_item": labs_package,
+                "quantity": Decimal("1.00"),
+                "unit_price": labs_package.amount,
+                "line_total": labs_package.amount,
+            },
+        )
+        if is_new:
+            created["invoice_lines"] += 1
+
+        invoice.discount_percent = owner.discount_percent
+        invoice.recalculate_totals()
+        invoice.status = Invoice.InvoiceStatus.POSTED
+        if invoice.formed_at is None:
+            invoice.formed_at = DEMO_DATETIME + timedelta(hours=2)
+        if invoice.posted_at is None:
+            invoice.posted_at = DEMO_DATETIME + timedelta(hours=2, minutes=5)
+        invoice.save(
+            update_fields=[
+                "discount_percent",
+                "subtotal_amount",
+                "total_amount",
+                "status",
+                "formed_at",
+                "posted_at",
+                "updated_at",
+            ]
+        )
+
+        payment, is_new = Payment.objects.get_or_create(
+            invoice=invoice,
+            method=Payment.PaymentMethod.CARD,
+            external_id="DEMO-PAY-0001",
+            defaults={
+                "amount": invoice.total_amount,
+                "paid_at": DEMO_DATETIME + timedelta(hours=2, minutes=10),
+            },
+        )
+        if is_new:
+            created["payments"] += 1
+        elif payment.amount != invoice.total_amount:
+            payment.amount = invoice.total_amount
+            payment.save(update_fields=["amount", "updated_at"])
+
+        total_paid = sum((p.amount for p in invoice.payments.all()), Decimal("0"))
+        if total_paid >= invoice.total_amount > 0 and invoice.status != Invoice.InvoiceStatus.PAID:
+            invoice.status = Invoice.InvoiceStatus.PAID
+            invoice.save(update_fields=["status", "updated_at"])
+
+        return invoice
+
+    def _seed_tasks_and_notifications(
+        self,
+        visit: Visit,
+        lab_order: LabOrder,
+        users: dict,
+        created: Counter,
+    ):
+        _, is_new = Task.objects.get_or_create(
+            title="Repeat blood collection in 24h",
+            visit=visit,
+            defaults={
+                "description": "Control CBC after hydration.",
+                "task_type": Task.TaskType.FOLLOW_UP,
+                "status": Task.TaskStatus.TODO,
+                "priority": Task.Priority.HIGH,
+                "lab_order": lab_order,
+                "assigned_to": users["assistant"],
+                "due_at": DEMO_DATETIME + timedelta(days=1),
+            },
+        )
+        if is_new:
+            created["tasks"] += 1
+
+        _, is_new = Notification.objects.get_or_create(
+            recipient=users["veterinarian"],
+            title="Demo: CBC result available",
+            defaults={
+                "channel": Notification.Channel.IN_APP,
+                "body": "WBC value has been saved for demo patient.",
+                "payload": {"visit_id": visit.id, "lab_order_id": lab_order.id},
+                "status": Notification.DeliveryStatus.PENDING,
+            },
+        )
+        if is_new:
+            created["notifications"] += 1
