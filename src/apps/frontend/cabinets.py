@@ -633,3 +633,352 @@ def documents_board(request):
             else [],
         },
     )
+
+
+def _close_current_bed_stay(hospitalization: Hospitalization, actor=None, notes: str = "") -> None:
+    current_stay = (
+        hospitalization.bed_stays.filter(is_current=True).order_by("-moved_in_at").first()
+    )
+    if current_stay is None:
+        return
+    current_stay.is_current = False
+    current_stay.moved_out_at = timezone.now()
+    if notes:
+        current_stay.notes = notes
+    if actor and current_stay.moved_by_id is None:
+        current_stay.moved_by = actor
+    current_stay.save(
+        update_fields=["is_current", "moved_out_at", "notes", "moved_by", "updated_at"]
+    )
+
+
+def _assign_hospitalization_bed(
+    hospitalization: Hospitalization, bed: HospitalBed, actor=None, notes: str = ""
+):
+    if bed.ward.branch_id != hospitalization.branch_id:
+        raise ValidationError("Койко-место не относится к филиалу госпитализации")
+    if not bed.is_active:
+        raise ValidationError("Койко-место неактивно")
+    if bed.status not in {HospitalBed.BedStatus.AVAILABLE, HospitalBed.BedStatus.OCCUPIED}:
+        raise ValidationError(f"Койко-место нельзя назначить в статусе {bed.status}")
+    is_occupied_by_other = (
+        Hospitalization.objects.filter(current_bed=bed).exclude(id=hospitalization.id).exists()
+    )
+    if is_occupied_by_other:
+        raise ValidationError("Койко-место уже занято")
+
+    previous_bed = hospitalization.current_bed
+    if previous_bed and previous_bed.id == bed.id:
+        return hospitalization
+
+    if previous_bed and previous_bed.status == HospitalBed.BedStatus.OCCUPIED:
+        previous_bed.status = HospitalBed.BedStatus.AVAILABLE
+        previous_bed.save(update_fields=["status", "updated_at"])
+        _close_current_bed_stay(
+            hospitalization,
+            actor=actor,
+            notes=f"Перемещение из {previous_bed.code}. {notes}".strip(),
+        )
+
+    bed.status = HospitalBed.BedStatus.OCCUPIED
+    bed.save(update_fields=["status", "updated_at"])
+
+    hospitalization.current_bed = bed
+    if hospitalization.cabinet_id is None and bed.cabinet_id:
+        hospitalization.cabinet = bed.cabinet
+    hospitalization.save(update_fields=["current_bed", "cabinet", "updated_at"])
+
+    HospitalBedStay.objects.create(
+        hospitalization=hospitalization,
+        bed=bed,
+        moved_by=actor if actor and actor.is_authenticated else None,
+        notes=notes,
+    )
+    return hospitalization
+
+
+def _release_hospitalization_bed(
+    hospitalization: Hospitalization,
+    *,
+    actor=None,
+    notes: str = "",
+    to_status: str = HospitalBed.BedStatus.AVAILABLE,
+):
+    bed = hospitalization.current_bed
+    if bed is None:
+        return
+    _close_current_bed_stay(hospitalization, actor=actor, notes=notes)
+    if bed.status == HospitalBed.BedStatus.OCCUPIED:
+        bed.status = to_status
+        bed.save(update_fields=["status", "updated_at"])
+    hospitalization.current_bed = None
+    hospitalization.save(update_fields=["current_bed", "updated_at"])
+
+
+@login_required
+def hospitalization_board(request):
+    _ensure_perm(request.user, "visits.view_hospitalization")
+
+    status_filter = (request.GET.get("status") or request.POST.get("status_filter") or "").strip()
+    scoped_hospitalizations_qs = restrict_queryset_for_user_scope(
+        queryset=Hospitalization.objects.select_related(
+            "visit",
+            "visit__pet",
+            "visit__owner",
+            "branch",
+            "cabinet",
+            "current_bed",
+            "current_bed__ward",
+            "current_bed__cabinet",
+        ).prefetch_related(
+            Prefetch(
+                "vitals",
+                queryset=HospitalVitalRecord.objects.select_related("recorded_by").order_by(
+                    "-measured_at"
+                ),
+            ),
+            Prefetch(
+                "procedure_plans",
+                queryset=HospitalProcedurePlan.objects.select_related("completed_by").order_by(
+                    "scheduled_at"
+                ),
+            ),
+            Prefetch(
+                "bed_stays",
+                queryset=HospitalBedStay.objects.select_related("bed", "moved_by").order_by(
+                    "-moved_in_at"
+                ),
+            ),
+        ),
+        user=request.user,
+        branch_field="branch",
+        cabinet_field="cabinet",
+    )
+    scoped_visits_qs = restrict_queryset_for_user_scope(
+        queryset=Visit.objects.select_related("pet", "owner", "branch", "cabinet"),
+        user=request.user,
+        branch_field="branch",
+        cabinet_field="cabinet",
+    )
+    scoped_beds_qs = restrict_queryset_for_user_scope(
+        queryset=HospitalBed.objects.select_related("ward", "ward__branch", "cabinet"),
+        user=request.user,
+        branch_field="ward__branch",
+        cabinet_field="cabinet",
+    )
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        try:
+            if action == "create_hospitalization":
+                _ensure_perm(request.user, "visits.add_hospitalization")
+                visit = get_object_or_404(scoped_visits_qs, pk=request.POST.get("visit_id"))
+                if Hospitalization.objects.filter(visit=visit).exists():
+                    raise ValidationError("Для визита уже существует госпитализация")
+                if visit.branch_id is None:
+                    raise ValidationError("У визита не указан филиал")
+                hospitalization = Hospitalization.objects.create(
+                    visit=visit,
+                    branch=visit.branch,
+                    cabinet=visit.cabinet,
+                    cage_number=(request.POST.get("cage_number") or "").strip(),
+                    care_plan=(request.POST.get("care_plan") or "").strip(),
+                    feeding_instructions=(request.POST.get("feeding_instructions") or "").strip(),
+                )
+                bed_id = request.POST.get("bed_id")
+                if bed_id:
+                    bed = get_object_or_404(
+                        scoped_beds_qs.filter(ward__branch=visit.branch), pk=bed_id
+                    )
+                    _assign_hospitalization_bed(
+                        hospitalization,
+                        bed,
+                        actor=request.user,
+                        notes="Первичное назначение койко-места",
+                    )
+                messages.success(request, f"Госпитализация #{hospitalization.id} создана.")
+
+            elif action == "transition_hospitalization":
+                _ensure_perm(request.user, "visits.change_hospitalization")
+                hospitalization = get_object_or_404(
+                    scoped_hospitalizations_qs, pk=request.POST.get("hospitalization_id")
+                )
+                new_status = (request.POST.get("new_status") or "").strip()
+                if not new_status:
+                    raise ValidationError("Не указан новый статус")
+                hospitalization.transition_to(new_status)
+                if new_status in {
+                    Hospitalization.HospitalizationStatus.DISCHARGED,
+                    Hospitalization.HospitalizationStatus.CANCELED,
+                }:
+                    _release_hospitalization_bed(
+                        hospitalization,
+                        actor=request.user,
+                        notes=f"Завершение госпитализации со статусом {new_status}",
+                        to_status=HospitalBed.BedStatus.CLEANING,
+                    )
+                hospitalization.save(update_fields=["status", "discharged_at", "updated_at"])
+                messages.success(request, f"Статус госпитализации #{hospitalization.id} обновлен.")
+
+            elif action == "assign_bed":
+                _ensure_perm(request.user, "visits.change_hospitalization")
+                hospitalization = get_object_or_404(
+                    scoped_hospitalizations_qs, pk=request.POST.get("hospitalization_id")
+                )
+                bed = get_object_or_404(
+                    scoped_beds_qs.filter(ward__branch=hospitalization.branch, is_active=True),
+                    pk=request.POST.get("bed_id"),
+                )
+                _assign_hospitalization_bed(
+                    hospitalization,
+                    bed,
+                    actor=request.user,
+                    notes=(request.POST.get("notes") or "").strip(),
+                )
+                messages.success(
+                    request,
+                    f"Для госпитализации #{hospitalization.id} назначено койко-место {bed.code}.",
+                )
+
+            elif action == "release_bed":
+                _ensure_perm(request.user, "visits.change_hospitalization")
+                hospitalization = get_object_or_404(
+                    scoped_hospitalizations_qs, pk=request.POST.get("hospitalization_id")
+                )
+                _release_hospitalization_bed(
+                    hospitalization,
+                    actor=request.user,
+                    notes=(request.POST.get("notes") or "").strip(),
+                    to_status=HospitalBed.BedStatus.AVAILABLE,
+                )
+                messages.success(
+                    request, f"Койко-место освобождено для госпитализации #{hospitalization.id}."
+                )
+
+            elif action == "add_vital":
+                _ensure_perm(request.user, "visits.add_hospitalvitalrecord")
+                hospitalization = get_object_or_404(
+                    scoped_hospitalizations_qs, pk=request.POST.get("hospitalization_id")
+                )
+                vital = HospitalVitalRecord(
+                    hospitalization=hospitalization,
+                    measured_at=_parse_datetime(request.POST.get("measured_at"), "measured_at")
+                    or timezone.now(),
+                    temperature_c=_parse_decimal(
+                        request.POST.get("temperature_c"), "temperature_c"
+                    ),
+                    pulse_bpm=_parse_int(request.POST.get("pulse_bpm"), "pulse_bpm"),
+                    respiratory_rate=_parse_int(
+                        request.POST.get("respiratory_rate"), "respiratory_rate"
+                    ),
+                    appetite_status=(
+                        request.POST.get("appetite_status")
+                        or HospitalVitalRecord.AppetiteStatus.NORMAL
+                    ),
+                    water_intake_ml=_parse_decimal(
+                        request.POST.get("water_intake_ml"), "water_intake_ml"
+                    ),
+                    urine_output_ml=_parse_decimal(
+                        request.POST.get("urine_output_ml"), "urine_output_ml"
+                    ),
+                    notes=(request.POST.get("notes") or "").strip(),
+                    recorded_by=request.user if request.user.is_authenticated else None,
+                )
+                vital.full_clean()
+                vital.save()
+                messages.success(
+                    request, f"Vitals добавлены для госпитализации #{hospitalization.id}."
+                )
+
+            elif action == "add_plan":
+                _ensure_perm(request.user, "visits.add_hospitalprocedureplan")
+                hospitalization = get_object_or_404(
+                    scoped_hospitalizations_qs, pk=request.POST.get("hospitalization_id")
+                )
+                plan = HospitalProcedurePlan(
+                    hospitalization=hospitalization,
+                    title=(request.POST.get("title") or "").strip(),
+                    instructions=(request.POST.get("instructions") or "").strip(),
+                    scheduled_at=_parse_datetime(
+                        request.POST.get("scheduled_at"), "scheduled_at", allow_blank=False
+                    ),
+                )
+                plan.full_clean()
+                plan.save()
+                messages.success(request, f"План процедуры #{plan.id} добавлен.")
+
+            elif action == "update_plan":
+                _ensure_perm(request.user, "visits.change_hospitalprocedureplan")
+                plan = get_object_or_404(
+                    HospitalProcedurePlan.objects.select_related("hospitalization"),
+                    pk=request.POST.get("plan_id"),
+                )
+                if not scoped_hospitalizations_qs.filter(id=plan.hospitalization_id).exists():
+                    raise PermissionDenied
+                new_status = (request.POST.get("new_status") or "").strip()
+                allowed_status = {code for code, _label in HospitalProcedurePlan.PlanStatus.choices}
+                if new_status not in allowed_status:
+                    raise ValidationError("Недопустимый статус плана")
+                plan.status = new_status
+                plan.notes = (request.POST.get("notes") or plan.notes).strip()
+                if new_status == HospitalProcedurePlan.PlanStatus.DONE:
+                    if plan.completed_at is None:
+                        plan.completed_at = timezone.now()
+                    if plan.completed_by_id is None and request.user.is_authenticated:
+                        plan.completed_by = request.user
+                plan.save(
+                    update_fields=["status", "notes", "completed_at", "completed_by", "updated_at"]
+                )
+                messages.success(request, f"План процедуры #{plan.id} обновлен.")
+            else:
+                messages.error(request, "Неизвестное действие")
+        except ValidationError as exc:
+            detail = exc.messages[0] if hasattr(exc, "messages") else str(exc)
+            messages.error(request, detail)
+        return _redirect_with_query("frontend:hospitalization-board", status=status_filter)
+
+    hospitalization_status_labels = dict(Hospitalization.HospitalizationStatus.choices)
+    queryset = scoped_hospitalizations_qs.order_by("-admitted_at")
+    if status_filter:
+        queryset = queryset.filter(status=status_filter)
+    hospitalizations = list(queryset[:40])
+    for hospitalization in hospitalizations:
+        hospitalization.allowed_transitions = [
+            {"code": code, "label": hospitalization_status_labels.get(code, code)}
+            for code in sorted(
+                hospitalization.ALLOWED_TRANSITIONS.get(hospitalization.status, set())
+            )
+        ]
+        hospitalization.recent_vitals = list(hospitalization.vitals.all()[:5])
+        hospitalization.recent_plans = list(hospitalization.procedure_plans.all()[:8])
+        hospitalization.current_stay = next(
+            (stay for stay in hospitalization.bed_stays.all() if stay.is_current),
+            None,
+        )
+
+    return render(
+        request,
+        "frontend/hospitalization_board.html",
+        {
+            "hospitalizations": hospitalizations,
+            "status_filter": status_filter,
+            "status_choices": list(Hospitalization.HospitalizationStatus.choices),
+            "appetite_choices": list(HospitalVitalRecord.AppetiteStatus.choices),
+            "plan_status_choices": list(HospitalProcedurePlan.PlanStatus.choices),
+            "admission_candidates": list(
+                scoped_visits_qs.filter(hospitalization__isnull=True)
+                .exclude(status__in=[Visit.VisitStatus.CANCELED, Visit.VisitStatus.CLOSED])
+                .order_by("-created_at")[:80]
+            ),
+            "beds": list(
+                scoped_beds_qs.filter(is_active=True).order_by(
+                    "ward__branch__name", "ward__code", "code"
+                )[:200]
+            ),
+            "can_create_hospitalization": request.user.has_perm("visits.add_hospitalization"),
+            "can_change_hospitalization": request.user.has_perm("visits.change_hospitalization"),
+            "can_add_vitals": request.user.has_perm("visits.add_hospitalvitalrecord"),
+            "can_add_plan": request.user.has_perm("visits.add_hospitalprocedureplan"),
+            "can_change_plan": request.user.has_perm("visits.change_hospitalprocedureplan"),
+        },
+    )
