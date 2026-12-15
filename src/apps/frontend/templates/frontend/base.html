@@ -8,47 +8,43 @@
   <link rel="stylesheet" href="{% static 'frontend/style.css' %}">
 </head>
 <body class="{% block body_class %}app-shell{% endblock %}">
-  <div class="bg-orb orb-a"></div>
-  <div class="bg-orb orb-b"></div>
-  <div class="bg-grid"></div>
-
   {% if user.is_authenticated %}
     <header class="topbar">
       <a class="brand" href="{% url 'frontend:dashboard' %}">
-        <span class="brand-mark">PT</span>
+        <img src="{% static 'frontend/mark.svg' %}" width="40" height="40" alt="">
         <span class="brand-text">
           <strong>PetTrace</strong>
           <small>Операционная панель</small>
         </span>
       </a>
 
-      <nav class="menu">
-        <a href="{% url 'frontend:role-home' %}">Мой кабинет</a>
-        <a href="{% url 'frontend:dashboard' %}">Дашборд</a>
-        <a href="{% url 'frontend:role-cabinets' %}">Ролевые кабинеты</a>
+      <nav class="menu" aria-label="Рабочие разделы">
+        <a href="{% url 'frontend:role-home' %}" {% if request.resolver_match.view_name == 'frontend:role-home' %}aria-current="page"{% endif %}>Мой кабинет</a>
+        <a href="{% url 'frontend:dashboard' %}" {% if request.resolver_match.view_name == 'frontend:dashboard' %}aria-current="page"{% endif %}>Обзор</a>
+        <a href="{% url 'frontend:role-cabinets' %}" {% if request.resolver_match.view_name == 'frontend:role-cabinets' %}aria-current="page"{% endif %}>Ролевые кабинеты</a>
         {% if perms.owners.view_owner %}
-          <a href="{% url 'frontend:owners-list' %}">Владельцы</a>
+          <a href="{% url 'frontend:owners-list' %}" {% if request.resolver_match.view_name == 'frontend:owners-list' %}aria-current="page"{% endif %}>Владельцы</a>
         {% endif %}
         {% if perms.pets.view_pet %}
-          <a href="{% url 'frontend:pets-list' %}">Животные</a>
+          <a href="{% url 'frontend:pets-list' %}" {% if request.resolver_match.view_name == 'frontend:pets-list' %}aria-current="page"{% endif %}>Животные</a>
         {% endif %}
         {% if perms.visits.view_appointment %}
-          <a href="{% url 'frontend:appointments-board' %}">Приемы</a>
+          <a href="{% url 'frontend:appointments-board' %}" {% if request.resolver_match.view_name == 'frontend:appointments-board' %}aria-current="page"{% endif %}>Приемы</a>
         {% endif %}
         {% if perms.labs.view_laborder %}
-          <a href="{% url 'frontend:labs-board' %}">Лаборатория</a>
+          <a href="{% url 'frontend:labs-board' %}" {% if request.resolver_match.view_name == 'frontend:labs-board' %}aria-current="page"{% endif %}>Лаборатория</a>
         {% endif %}
         {% if perms.documents.view_clinicaldocument or perms.documents.view_generateddocument or perms.documents.view_documenttemplate %}
-          <a href="{% url 'frontend:documents-board' %}">Документы</a>
+          <a href="{% url 'frontend:documents-board' %}" {% if request.resolver_match.view_name == 'frontend:documents-board' %}aria-current="page"{% endif %}>Документы</a>
         {% endif %}
         {% if perms.visits.view_hospitalization %}
-          <a href="{% url 'frontend:hospitalization-board' %}">Стационар</a>
+          <a href="{% url 'frontend:hospitalization-board' %}" {% if request.resolver_match.view_name == 'frontend:hospitalization-board' %}aria-current="page"{% endif %}>Стационар</a>
         {% endif %}
         {% if perms.visits.view_medicationadministration %}
-          <a href="{% url 'frontend:mar-board' %}">MAR</a>
+          <a href="{% url 'frontend:mar-board' %}" {% if request.resolver_match.view_name == 'frontend:mar-board' %}aria-current="page"{% endif %}>Назначения</a>
         {% endif %}
         {% if perms.billing.view_invoice %}
-          <a href="{% url 'frontend:finance-board' %}">Финансы</a>
+          <a href="{% url 'frontend:finance-board' %}" {% if request.resolver_match.view_name == 'frontend:finance-board' %}aria-current="page"{% endif %}>Финансы</a>
         {% endif %}
       </nav>
 
